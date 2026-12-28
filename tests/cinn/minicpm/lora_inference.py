@@ -24,6 +24,11 @@ parser = argparse.ArgumentParser(__doc__)
 parser.add_argument("--source", type=Path, required=True)
 parser.add_argument("--output", type=Path, required=True)
 parser.add_argument("--dtype", choices=["float32", "bfloat16"], default="bfloat16")
+parser.add_argument("--length", type=int, default=128)
+parser.add_argument("--checkpoint-format", choices=["origin", "flex_checkpoint"], default="origin")
+parser.add_argument("--attention-backend", choices=["eager", "sdpa"], default="eager")
+parser.add_argument("--fuse-rms-norm", action="store_true")
+parser.add_argument("--input-file", type=Path)
 args = parser.parse_args()
 if (args.output / "result.json").exists():
     parser.error("Results already exist; choose a new output directory")
@@ -42,8 +47,8 @@ paddle.set_device("gpu:0")
 paddle.seed(42)
 paddle.jit.ignore_module([configuration_utils])
 config = AutoConfig.from_pretrained(str(args.source))
-config._attn_implementation = "eager"
-config.fuse_rms_norm = False
+config._attn_implementation = args.attention_backend
+config.fuse_rms_norm = args.fuse_rms_norm
 config.use_cache = False
 model_class = AutoModelForCausalLM
 model = model_class.from_pretrained(
@@ -51,14 +56,18 @@ model = model_class.from_pretrained(
     config=config,
     dtype=args.dtype,
     load_via_cpu=False,
-    load_checkpoint_format="origin",
+    load_checkpoint_format=args.checkpoint_format,
     convert_from_hf=True,
 )
 model.eval()
 tokenizer = AutoTokenizer.from_pretrained(str(args.source))
-tokens = tokenizer(
-    "Weather forecasting uses atmospheric observations and physical models to predict future weather. " * 32
-)["input_ids"][:128]
+text = (
+    args.input_file.read_text()
+    if args.input_file
+    else "Weather forecasting uses atmospheric observations and physical models to predict future weather. " * 32
+)
+tokens = tokenizer(text)["input_ids"][: args.length]
+assert len(tokens) == args.length
 inputs = {"input_ids": paddle.to_tensor([tokens])}
 
 
@@ -75,6 +84,12 @@ wrapper = Prefill(model).eval()
 args.output.mkdir(parents=True, exist_ok=True)
 report = dict(
     model="minicpm",
+    checkpoint_name=getattr(config, "_name_or_path", ""),
+    config_class=type(config).__name__,
+    model_class=type(model).__module__ + "." + type(model).__name__,
+    checkpoint_format=args.checkpoint_format,
+    attention_backend=args.attention_backend,
+    fuse_rms_norm=args.fuse_rms_norm,
     source=str(args.source),
     dtype=args.dtype,
     gpu_load_strategy="native",

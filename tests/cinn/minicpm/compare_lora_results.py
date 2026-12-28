@@ -32,6 +32,14 @@ def compare(root):
     dynamic, cinn = runs
     identity = (
         "model",
+        "checkpoint_name",
+        "config_class",
+        "model_class",
+        "checkpoint_format",
+        "attention_backend",
+        "fuse_rms_norm",
+        "compiler_capture",
+        "compiler_target_layers",
         "source",
         "dtype",
         "gpu",
@@ -51,6 +59,14 @@ def compare(root):
     for key in identity:
         require(dynamic.get(key) == cinn.get(key), f"Pair metadata differs: {key}")
     require(bool(dynamic.get("input_sha256")), "Missing input hash")
+    if cinn.get("compiler_capture") == "mlp":
+        evidence = cinn.get("compile_evidence", {})
+        count = cinn["compiler_target_layers"]
+        require(evidence.get("compiled_layers") == count, "Not every target layer compiled")
+        require(
+            len(evidence.get("cache_counts", [])) == count and all(evidence["cache_counts"]),
+            "Missing layer compilation evidence",
+        )
     initial = dynamic.get("initial_parameter_sample_sha256")
     require(
         bool(initial) and initial == cinn.get("initial_parameter_sample_sha256"),

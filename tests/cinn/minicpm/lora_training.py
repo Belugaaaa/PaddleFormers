@@ -29,6 +29,11 @@ parser.add_argument("--mode", choices=["dynamic", "cinn"], required=True)
 parser.add_argument("--steps", type=int, default=500)
 parser.add_argument("--length", type=int, default=64)
 parser.add_argument("--dtype", choices=["float32", "bfloat16"], default="float32")
+parser.add_argument("--checkpoint-format", choices=["origin", "flex_checkpoint"], default="origin")
+parser.add_argument("--attention-backend", choices=["eager", "sdpa"], default="eager")
+parser.add_argument("--fuse-rms-norm", action="store_true")
+parser.add_argument("--input-file", type=Path)
+parser.add_argument("--compile-scope", choices=["full_graph", "mlp"], default="full_graph")
 parser.add_argument("--diagnostics", action="store_true", default=True)
 args = parser.parse_args()
 if args.steps < 1 or args.length < 1:
@@ -53,18 +58,22 @@ paddle.jit.ignore_module([configuration_utils])
 args.output.mkdir(parents=True, exist_ok=True)
 model_class = AutoModelForCausalLM
 config = AutoConfig.from_pretrained(str(args.source))
-config._attn_implementation = "eager"
-config.fuse_rms_norm = False
+config._attn_implementation = args.attention_backend
+config.fuse_rms_norm = args.fuse_rms_norm
 config.use_cache = False
 tokenizer = AutoTokenizer.from_pretrained(str(args.source))
-text = "Weather forecasting uses atmospheric observations and physical models to predict future weather. " * 32
+text = (
+    args.input_file.read_text()
+    if args.input_file
+    else "Weather forecasting uses atmospheric observations and physical models to predict future weather. " * 32
+)
 tokens = tokenizer(text)["input_ids"][: args.length + 1]
 assert len(tokens) == args.length + 1
 ids = paddle.to_tensor([tokens[:-1]])
 labels = paddle.to_tensor([tokens[1:]])
 inputs = {"input_ids": ids}
 kwargs = dict(config=config, dtype=args.dtype)
-kwargs.update(load_checkpoint_format="origin", convert_from_hf=True)
+kwargs.update(load_checkpoint_format=args.checkpoint_format, convert_from_hf=True)
 base = model_class.from_pretrained(str(args.source), load_via_cpu=False, **kwargs)
 if getattr(config, "tie_word_embeddings", False):
     np.testing.assert_array_equal(base.lm_head.weight.numpy(), base.model.embed_tokens.weight.numpy())
@@ -81,10 +90,20 @@ if args.diagnostics:
 
     diagnostics = TrainingDiagnostics(model, trainable, args.output, args.mode)
 if args.mode == "cinn":
-    model = paddle.jit.to_static(model, backend="CINN", full_graph=True)
+    if args.compile_scope == "mlp":
+        for layer in base.model.layers:
+            layer.mlp.forward = paddle.jit.to_static(layer.mlp.forward, backend="CINN", full_graph=True)
+    else:
+        model = paddle.jit.to_static(model, backend="CINN", full_graph=True)
 optimizer = paddle.optimizer.Adam(learning_rate=1e-05, parameters=trainable)
 metadata = dict(
     model="minicpm",
+    checkpoint_name=getattr(config, "_name_or_path", ""),
+    config_class=type(config).__name__,
+    model_class=type(base).__module__ + "." + type(base).__name__,
+    checkpoint_format=args.checkpoint_format,
+    attention_backend=args.attention_backend,
+    fuse_rms_norm=args.fuse_rms_norm,
     source=str(args.source),
     mode=args.mode,
     gpu_load_strategy="native",
@@ -101,7 +120,8 @@ metadata = dict(
     paddle=paddle.__version__,
     dataset_convergence=False,
     compiler_environment={k: v for (k, v) in os.environ.items() if k.startswith("FLAGS_cinn")},
-    compiler_capture="full_graph",
+    compiler_capture=args.compile_scope,
+    compiler_target_layers=len(base.model.layers) if args.compile_scope == "mlp" else None,
     input_sha256=hashlib.sha256(
         b"".join((value.numpy().tobytes() for value in inputs.values())) + labels.numpy().tobytes()
     ).hexdigest(),
@@ -141,7 +161,15 @@ with (args.output / f"{args.mode}.csv").open("w", newline="") as stream:
         if step % 50 == 0:
             print("minicpm", args.mode, step, value, elapsed, flush=True)
 assert any((not np.array_equal(old, p.numpy()) for (old, p) in zip(first, trainable)))
+compile_evidence = dict(scope="eager", compiled_layers=0)
+if args.mode == "cinn":
+    compile_evidence = dict(scope=args.compile_scope)
+    if args.compile_scope == "mlp":
+        counts = [len(layer.mlp.forward.program_cache) for layer in base.model.layers]
+        assert all(count > 0 for count in counts), "CINN did not compile every target layer"
+        compile_evidence.update(compiled_layers=len(counts), cache_counts=counts)
 metadata.update(
+    compile_evidence=compile_evidence,
     seconds=float(np.mean(durations)),
     samples_per_second=1 / float(np.mean(durations)),
     first_loss=losses[0],
